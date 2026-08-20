@@ -37,11 +37,20 @@ NodeHandler {
 	/* Methods for directly interacting with Synth Nodes */
 
 	free {
-		node.free;
+		node.free
+		/*
+		if (node.isPlaying, {
+			node.free;
 
-		if (verbose == true) {
-			("[NodeHandler] freeNode: " ++ node).postln;
-		}
+			if (verbose == true) {
+				("[NodeHandler] freeNode: " ++ node).postln;
+			};
+		}, {
+			if (verbose == true) {
+				("[NodeHandler] freeNode: " ++ node ++ " not playing!").postln;
+			};
+		})
+		*/
 	}
 
 	/*

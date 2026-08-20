@@ -19,6 +19,7 @@ MidiListener {
 	var monoPriority;
 	var monoNoteOnHistoryCounter;
 	var monoNoteOnHistory;
+	var monoKey;
 
 	// MIDI touch values
 	var touch, touchParams;
@@ -55,7 +56,7 @@ MidiListener {
 	init {
 		MIDIClient.init;
 		MIDIIn.connectAll;
-		MIDIFunc.trace(true);
+		//MIDIFunc.trace(true);
 
 		/*
 		MIDIClient.sources.do { |src, i|
@@ -96,6 +97,8 @@ MidiListener {
 		monoNoteOnHistoryCounter = Array.fill(16, { 0 }); // Represents all 16 MIDI channels, initialized to 0. Supports a maximum signed integer value of 2147483647, and resets to 0 when there are no notes in the history.
 
 		monoNoteOnHistory = Array.fillND([16, 128]); // Represents all 16 MIDI channels, initialized to an empty array. Each channel index is populated by a list containing all MIDI note numbers with their last-set [velocity, order].
+
+		monoKey = nil;
 
 		// touch and touchParams can be combined into a structure grouping the value and associated controls: Array.fill(16, { [0, []] });
 
@@ -329,84 +332,97 @@ MidiListener {
 				// Force the noteOff of a playing monophonic Synth Node according to the portamento setting and retrigger behavior
 				//if (notes[channel][nodeIndex].isPlaying, {
 
-					if (devicePatches[channel].notNil) {
-						// Add the note to the trigger history
-						monoNoteOnHistory[channel][key] = [velocity, monoNoteOnHistoryCounter[channel]];
-						monoNoteOnHistoryCounter[channel] = monoNoteOnHistoryCounter[channel] + 1;
-					};
+				if (devicePatches[channel].notNil) {
+					// Add the note to the trigger history
+					monoNoteOnHistory[channel][key] = [velocity, monoNoteOnHistoryCounter[channel]];
+					monoNoteOnHistoryCounter[channel] = monoNoteOnHistoryCounter[channel] + 1;
+				};
 
-					switch(monoPriority[channel])
-					{ 4 } {
-						// Iterate through the list and update to the highest note
-						monoNoteOnHistory[channel].do { arg historicalNote, noteIndex;
-							if (historicalNote != nil) {
+				switch(monoPriority[channel])
+				{ 4 } {
+					// Iterate through the list and update to the highest note
+					monoNoteOnHistory[channel].do { arg historicalNote, noteIndex;
+						if (historicalNote != nil) {
+							key = noteIndex;
+							velocity = historicalNote[0];
+						};
+					};
+				}
+				{ 3 } {
+					// Iterate through the list and update to the lowest note
+					monoNoteOnHistory[channel].reverseDo { arg historicalNote, noteIndex;
+						if (historicalNote != nil) {
+							key = 127 - noteIndex;
+							velocity = historicalNote[0];
+						};
+					};
+				}
+				{ 2 } {
+					// Update to the latest note (i.e. key = num)
+				}
+				{ 1 } {
+					// Update to the earliest note
+					var lowestHistoryValue = 2147483647;
+
+					monoNoteOnHistory[channel].do { arg historicalNote, noteIndex;
+						if (historicalNote != nil) {
+							if (historicalNote[1] <= lowestHistoryValue) {
+								lowestHistoryValue = historicalNote[1];
 								key = noteIndex;
 								velocity = historicalNote[0];
 							};
 						};
-					}
-					{ 3 } {
-						// Iterate through the list and update to the lowest note
-						monoNoteOnHistory[channel].reverseDo { arg historicalNote, noteIndex;
-							if (historicalNote != nil) {
-								key = 127 - noteIndex;
-								velocity = historicalNote[0];
-							};
-						};
-					}
-					{ 2 } {
-						// Update to the latest note (i.e. key = key)
-					}
-					{ 1 } {
-						// Update to the earliest note
-						var lowestHistoryValue = 2147483647;
+					};
+				}
+				{
+					// Update to the latest note (i.e. key = num)
+				};
 
-						monoNoteOnHistory[channel].do { arg historicalNote, noteIndex;
-							if (historicalNote != nil) {
-								if (historicalNote[1] <= lowestHistoryValue) {
-									lowestHistoryValue = historicalNote[1];
-									key = noteIndex;
-									velocity = historicalNote[0];
-								};
-							};
-						};
-					}
-					{ /* Update to the latest note (i.e. key = key)*/ };
+				// If the new note will not replace the playing note (e.g. in low-note and high-note priorities) and the portamento is off, we should NOT retrigger the envelope. -> Essentially "ignore" the note until it gets priority. Need to know the key and velocity of the currently playing note.
+
 
 
 				if (monoNoteOnHistoryCounter[channel] > 1, { // More than one note in the history, update the playing Synth Node to the correct one.
-					switch(monoPortamentoEnabled[channel])
-					{ 0 } {
-						switch(retriggerBehavior[channel])
-						{ 1 } {
-							if (notes[channel][nodeIndex].isPlaying) {
-								notes[channel][nodeIndex].free; // Forcefully remove the Synth Node from the server to silence it
-							};
 
-							if (devicePatches[channel].notNil) {
-								notes[channel][nodeIndex] = this.newSynthNode(channel, key, velocity, verbose);
+					// Only update the playing Synth Node if we send it a new key that will update the sound immediately according to the note priority.
+					if (num == key) {
+						monoKey = key;
+
+						switch(monoPortamentoEnabled[channel])
+						{ 0 } {
+							switch(retriggerBehavior[channel])
+							{ 1 } {
+								//if (notes[channel][nodeIndex].isPlaying) {
+									notes[channel][nodeIndex].free; // Forcefully remove the Synth Node from the server to silence it
+								//};
+
+								if (devicePatches[channel].notNil) {
+									notes[channel][nodeIndex] = this.newSynthNode(channel, key, velocity, verbose);
+								};
+							}
+							{
+								//if (notes[channel][nodeIndex].isPlaying) {
+									notes[channel][nodeIndex].closeGate; // Allow the Synth Node to naturally finish the Patch's envelope
+								//};
+
+								if (devicePatches[channel].notNil) {
+									notes[channel][nodeIndex] = this.newSynthNode(channel, key, velocity, verbose);
+								};
 							};
 						}
 						{
+							// Update the key and velocity for the running Synth Node
 							if (notes[channel][nodeIndex].isPlaying) {
-								notes[channel][nodeIndex].closeGate; // Allow the Synth Node to naturally finish the Patch's envelope
+								notes[channel][nodeIndex].setKey(this.normalize(key));
+								notes[channel][nodeIndex].setVelocity(this.normalize(velocity));
 							};
 
-							if (devicePatches[channel].notNil) {
-								notes[channel][nodeIndex] = this.newSynthNode(channel, key, velocity, verbose);
-							};
+							//}); // Allow the playing Synth Node to continue its envelope uninterruped
 						};
-					}
-					{
-						// Update the key and velocity for the running Synth Node
-						//if (notes[channel][nodeIndex].isPlaying, {
-						notes[channel][nodeIndex].setKey(this.normalize(key));
-						notes[channel][nodeIndex].setVelocity(this.normalize(velocity));
-						//}, {
-
-						//}); // Allow the playing Synth Node to continue its envelope uninterruped
 					};
 				}, { // First note played in the history, create a new Synth Node.
+					monoKey = key;
+
 					if (devicePatches[channel].notNil) {
 						notes[channel][nodeIndex] = this.newSynthNode(channel, key, velocity, verbose);
 					};
@@ -414,11 +430,15 @@ MidiListener {
 			}, {
 				// Controls how forcefully to silence a Synth Node already playing on the specified key in polyphonic mode. The following modes still apply if the gate has already been closed but the Synth Node is still creating sound.
 				// Can expand on this idea to control cross-channel silencing on trigger or release from one channel to many. Simple example is silencing an open-hat on one channel by triggering a closed-hat on another channel!
-				if (notes[channel][nodeIndex].isPlaying) {
+				//if (notes[channel][nodeIndex].isPlaying) {
 					switch(retriggerBehavior[channel])
-					{ 1 } {	notes[channel][nodeIndex].free } // Forcefully remove the Synth Node from the server to silence it
-					{ notes[channel][nodeIndex].closeGate }; // Allow the Synth Node to naturally finish the Patch's envelope
-				};
+					{ 1 } {
+						notes[channel][nodeIndex].free // Forcefully remove the Synth Node from the server to silence it
+					}
+					{
+						notes[channel][nodeIndex].closeGate // Allow the Synth Node to naturally finish the Patch's envelope
+					};
+				//};
 
 				if (devicePatches[channel].notNil) {
 					notes[channel][nodeIndex] = this.newSynthNode(channel, key, velocity, verbose);
@@ -448,8 +468,6 @@ MidiListener {
 			var nodeIndex = num;
 			var mono = false;
 
-			monoNoteOnHistory[channel][num] = nil; // Clear the note from the history when it's released
-
 			switch(monoPriority[channel])
 			{ 4 } {	mono = true }
 			{ 3 } {	mono = true	}
@@ -457,12 +475,13 @@ MidiListener {
 			{ 1 } {	mono = true	}
 			{ mono = false };
 
-			if (mono == true) {
-				nodeIndex = 0;
-			};
-
-			if (notes[channel][nodeIndex].isPlaying) {
+			//if (notes[channel][nodeIndex].isPlaying) {
 				if (mono == true, {
+
+				nodeIndex = 0;
+
+				monoNoteOnHistory[channel][num] = nil; // Clear the note from the history when it's released
+
 					// If there are still keys in the history, update to the new one with/ without portamento
 					switch(monoPriority[channel])
 					{ 4 } {
@@ -526,34 +545,46 @@ MidiListener {
 						};
 					};
 
-					if ((key != nil) && (velocity != nil), {
+				// If the note off is not the currently playing key and velocity, ignore it. We shouldn't retrigger the envelope or change portamento key and velocity!
+
+				if ((key != nil) && (velocity != nil), {
+					key.postln;
+					monoKey.postln;
+					if (key != monoKey) { // Only affect the Synth Node if the note off causes a change to a new key according to the note priority.
+						monoKey = key;
+
 						switch(monoPortamentoEnabled[channel])
 						{ 0 } {
 							switch(retriggerBehavior[channel])
 							{ 1 } {
-								if (notes[channel][nodeIndex].isPlaying) {
+								//if (notes[channel][nodeIndex].isPlaying) {
 									notes[channel][nodeIndex].free; // Forcefully remove the Synth Node from the server to silence it
-								};
+								//};
 							}
 							{
-								if (notes[channel][nodeIndex].isPlaying) {
+								//if (notes[channel][nodeIndex].isPlaying) {
 									notes[channel][nodeIndex].closeGate; // Allow the Synth Node to naturally finish the Patch's envelope
-								};
+								//};
 							};
 
 							// Create a new Synth Node
-							notes[channel][nodeIndex] = this.newSynthNode(channel, key, velocity, verbose);
+							if (devicePatches[channel].notNil) {
+								notes[channel][nodeIndex] = this.newSynthNode(channel, key, velocity, verbose);
+							};
 						}
 						{
 							// Update the key and velocity for the running Synth Node
-							notes[channel][nodeIndex].setKey(this.normalize(key));
-							notes[channel][nodeIndex].setVelocity(this.normalize(velocity));
+							if (notes[channel][nodeIndex].isPlaying) {
+								notes[channel][nodeIndex].setKey(this.normalize(key));
+								notes[channel][nodeIndex].setVelocity(this.normalize(velocity));
+							};
 						};
+					};
 					}, {
 						// No notes left in the history, close the gate used to hold the monophonic envelope open
-						if (notes[channel][nodeIndex].isPlaying) {
+						//if (notes[channel][nodeIndex].isPlaying) {
 							notes[channel][nodeIndex].closeGate;
-						};
+						//};
 
 						// Reset the note history counter
 						monoNoteOnHistoryCounter[channel] = 0;
@@ -561,11 +592,11 @@ MidiListener {
 					});
 				}, {
 					// Close the gate used to hold the polyphonic envelope open
-					if (notes[channel][nodeIndex].isPlaying) {
+					//if (notes[channel][nodeIndex].isPlaying) {
 						notes[channel][nodeIndex].closeGate;
-					};
+					//};
 				});
-			};
+			//};
 
 			monoNoteOnHistory[channel].postln;
 
