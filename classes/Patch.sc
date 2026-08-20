@@ -28,7 +28,7 @@ Patch {
 			symbolOnServer = name.asSymbol; // Change the name of the patch to match what's on the server?
 		});
 
-		SynthDef(symbolOnServer, { |out = 0, level = 0.125|
+		SynthDef(symbolOnServer, { |out = 0, level = 1|
 
 			var sig = SynthDef.wrap(function, prependArgs: params);
 

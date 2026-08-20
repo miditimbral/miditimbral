@@ -13,7 +13,7 @@ MidiListener {
 	//var noteHistory; // Stores the order of notes being triggered
 	// This is implemented as a stack that we push into @ noteOn and pop out @ noteOff.
 
-	var polyRetriggerBehavior;
+	var retriggerBehavior;
 
 	var monoPortamentoEnabled;
 	var monoPriority;
@@ -55,6 +55,7 @@ MidiListener {
 	init {
 		MIDIClient.init;
 		MIDIIn.connectAll;
+		MIDIFunc.trace(true);
 
 		/*
 		MIDIClient.sources.do { |src, i|
@@ -86,7 +87,7 @@ MidiListener {
 		// Unfold these into a 16 x 128 matrix for channel addressing
 		notes = Array.fillND([16, 128]); // Represents all 16 MIDI channels * 128 MIDI notes, initialized to nil. Each index is populated by a Synth instance when a note is triggered. -> Eventually each index can contain an array so that  same-note polyphony is possible!
 
-		polyRetriggerBehavior = Array.fill(16, { 0 }); // Represents all 16 MIDI channels, initialized to 0. Each index is populated by the polyphonic note retrigger behavior.
+		retriggerBehavior = Array.fill(16, { 0 }); // Represents all 16 MIDI channels, initialized to 0. Each index is populated by the polyphonic note retrigger behavior.
 
 		monoPortamentoEnabled = Array.fill(16, { 0 }); // Represents all 16 MIDI channels, initialized to 0. Each index is populated by the monophonic protamento state.
 
@@ -144,7 +145,7 @@ MidiListener {
 
 			this.registerMidiMonoPortamentoEnabled(deviceChannel, verbose);
 			this.registerMidiMonoPriority(deviceChannel, verbose);
-			this.registerMidiPolyRetriggerBehavior(deviceChannel, verbose);
+			this.registerMidiretriggerBehavior(deviceChannel, verbose);
 
 			// Register all MIDI CC symbols for use as NamedControls in patches, ignoring any in the reserved list.
 			128.do { arg index;
@@ -195,7 +196,19 @@ MidiListener {
 	registerMidiStop { |verbose = false|
 
 		MIDIdef.stop(deviceName ++ "Stop", {
-			// Close the gate on all Synth Nodes?
+			// Close the gate used to hold the envelope open if applicable, for every note on all channels.
+			16.do { arg deviceChannel;
+				128.do { arg note;
+					if (notes[deviceChannel][note].isPlaying) {
+						//notes[deviceChannel][note].closeGate; // This seems to revert to the first note on when mono portamento is off...
+						notes[deviceChannel][note].free;
+					};
+				};
+
+				// Reset the note history
+				monoNoteOnHistoryCounter[deviceChannel] = 0;
+				monoNoteOnHistory[deviceChannel] = Array.fill(128, { nil });
+			};
 
 			if (verbose == true) {
 				("deviceName: " ++ deviceName ++ ", deviceUID: " ++ deviceUid ++ ", message: stop").postln;
@@ -313,43 +326,15 @@ MidiListener {
 				// Always create the Synth Node in index 0 of the MIDI note array
 				nodeIndex = 0;
 
-				"mono".postln;
+				// Force the noteOff of a playing monophonic Synth Node according to the portamento setting and retrigger behavior
+				//if (notes[channel][nodeIndex].isPlaying, {
 
-				// Force the retrigger of a playing monophonic Synth Node according to the retrigger behavior
-				if (notes[channel][nodeIndex].isPlaying) {
-					switch(monoPortamentoEnabled[channel])
-					{ 0 } {
-						switch(polyRetriggerBehavior[channel])
-						{ 1 } {
-							notes[channel][nodeIndex].free; // Forcefully remove the Synth Node from the server to silence it
-						}
-						{
-							notes[channel][nodeIndex].closeGate; // Allow the Synth Node to naturally finish the Patch's envelope
-						};
-					}
-					{ }; // Allow a playing Synth Node to continue its envelope uninterruped
-				};
-			}, {
-				// Controls how forcefully to silence a Synth Node already playing on the specified key in polyphonic mode. The following modes still apply if the gate has already been closed but the Synth Node is still creating sound.
-				// Can expand on this idea to control cross-channel silencing on trigger or release from one channel to many. Simple example is silencing an open-hat on one channel by triggering a closed-hat on another channel!
-				if (notes[channel][nodeIndex].isPlaying) {
-					switch(polyRetriggerBehavior[channel])
-					{ 1 } {	notes[channel][nodeIndex].free } // Forcefully remove the Synth Node from the server to silence it
-					{ notes[channel][nodeIndex].closeGate }; // Allow the Synth Node to naturally finish the Patch's envelope
-				};
-			});
+					if (devicePatches[channel].notNil) {
+						// Add the note to the trigger history
+						monoNoteOnHistory[channel][key] = [velocity, monoNoteOnHistoryCounter[channel]];
+						monoNoteOnHistoryCounter[channel] = monoNoteOnHistoryCounter[channel] + 1;
+					};
 
-			(notes[channel][nodeIndex]).postln;
-			("isPlaying=" ++ notes[channel][nodeIndex].isPlaying).postln;
-
-			if (devicePatches[channel].notNil) {
-				// Add the note to the trigger history
-				monoNoteOnHistory[channel][key] = [velocity, monoNoteOnHistoryCounter[channel]];
-				monoNoteOnHistoryCounter[channel] = monoNoteOnHistoryCounter[channel] + 1;
-
-				if (notes[channel][nodeIndex].isPlaying == false, {
-					notes[channel][nodeIndex] = this.newSynthNode(channel, key, velocity, verbose);
-				}, {
 					switch(monoPriority[channel])
 					{ 4 } {
 						// Iterate through the list and update to the highest note
@@ -362,10 +347,8 @@ MidiListener {
 					}
 					{ 3 } {
 						// Iterate through the list and update to the lowest note
-						monoNoteOnHistory[channel].postln;
 						monoNoteOnHistory[channel].reverseDo { arg historicalNote, noteIndex;
 							if (historicalNote != nil) {
-								noteIndex.postln;
 								key = 127 - noteIndex;
 								velocity = historicalNote[0];
 							};
@@ -390,13 +373,59 @@ MidiListener {
 					}
 					{ /* Update to the latest note (i.e. key = key)*/ };
 
-					// Update the key and velocity for the running Synth Node
-					notes[channel][nodeIndex].setKey(this.normalize(key));
-					notes[channel][nodeIndex].setVelocity(this.normalize(velocity));
-					key.postln;
-					velocity.postln;
+
+				if (monoNoteOnHistoryCounter[channel] > 1, { // More than one note in the history, update the playing Synth Node to the correct one.
+					switch(monoPortamentoEnabled[channel])
+					{ 0 } {
+						switch(retriggerBehavior[channel])
+						{ 1 } {
+							if (notes[channel][nodeIndex].isPlaying) {
+								notes[channel][nodeIndex].free; // Forcefully remove the Synth Node from the server to silence it
+							};
+
+							if (devicePatches[channel].notNil) {
+								notes[channel][nodeIndex] = this.newSynthNode(channel, key, velocity, verbose);
+							};
+						}
+						{
+							if (notes[channel][nodeIndex].isPlaying) {
+								notes[channel][nodeIndex].closeGate; // Allow the Synth Node to naturally finish the Patch's envelope
+							};
+
+							if (devicePatches[channel].notNil) {
+								notes[channel][nodeIndex] = this.newSynthNode(channel, key, velocity, verbose);
+							};
+						};
+					}
+					{
+						// Update the key and velocity for the running Synth Node
+						//if (notes[channel][nodeIndex].isPlaying, {
+						notes[channel][nodeIndex].setKey(this.normalize(key));
+						notes[channel][nodeIndex].setVelocity(this.normalize(velocity));
+						//}, {
+
+						//}); // Allow the playing Synth Node to continue its envelope uninterruped
+					};
+				}, { // First note played in the history, create a new Synth Node.
+					if (devicePatches[channel].notNil) {
+						notes[channel][nodeIndex] = this.newSynthNode(channel, key, velocity, verbose);
+					};
 				});
-			};
+			}, {
+				// Controls how forcefully to silence a Synth Node already playing on the specified key in polyphonic mode. The following modes still apply if the gate has already been closed but the Synth Node is still creating sound.
+				// Can expand on this idea to control cross-channel silencing on trigger or release from one channel to many. Simple example is silencing an open-hat on one channel by triggering a closed-hat on another channel!
+				if (notes[channel][nodeIndex].isPlaying) {
+					switch(retriggerBehavior[channel])
+					{ 1 } {	notes[channel][nodeIndex].free } // Forcefully remove the Synth Node from the server to silence it
+					{ notes[channel][nodeIndex].closeGate }; // Allow the Synth Node to naturally finish the Patch's envelope
+				};
+
+				if (devicePatches[channel].notNil) {
+					notes[channel][nodeIndex] = this.newSynthNode(channel, key, velocity, verbose);
+				};
+			});
+
+			monoNoteOnHistory[channel].postln;
 
 			if (verbose == true) {
 				("deviceName: " ++ deviceName ++ ", deviceUID: " ++ deviceUid ++ ", deviceChannel: " ++ deviceChannel  ++ ", message: noteOn " ++ num).postln;
@@ -433,9 +462,7 @@ MidiListener {
 			};
 
 			if (notes[channel][nodeIndex].isPlaying) {
-
 				if (mono == true, {
-
 					// If there are still keys in the history, update to the new one with/ without portamento
 					switch(monoPriority[channel])
 					{ 4 } {
@@ -449,10 +476,8 @@ MidiListener {
 					}
 					{ 3 } {
 						// Iterate through the list and update to the lowest note
-						monoNoteOnHistory[channel].postln;
 						monoNoteOnHistory[channel].reverseDo { arg historicalNote, noteIndex;
 							if (historicalNote != nil) {
-								noteIndex.postln;
 								key = 127 - noteIndex;
 								velocity = historicalNote[0];
 							};
@@ -504,9 +529,11 @@ MidiListener {
 					if ((key != nil) && (velocity != nil), {
 						switch(monoPortamentoEnabled[channel])
 						{ 0 } {
-							switch(polyRetriggerBehavior[channel])
+							switch(retriggerBehavior[channel])
 							{ 1 } {
-								notes[channel][nodeIndex].free; // Forcefully remove the Synth Node from the server to silence it
+								if (notes[channel][nodeIndex].isPlaying) {
+									notes[channel][nodeIndex].free; // Forcefully remove the Synth Node from the server to silence it
+								};
 							}
 							{
 								if (notes[channel][nodeIndex].isPlaying) {
@@ -529,9 +556,8 @@ MidiListener {
 						};
 
 						// Reset the note history counter
-						// Need to do this for poly mode as well?
 						monoNoteOnHistoryCounter[channel] = 0;
-						monoNoteOnHistory[deviceChannel] = Array.fill(128, { nil });
+						monoNoteOnHistory[channel] = Array.fill(128, { nil });
 					});
 				}, {
 					// Close the gate used to hold the polyphonic envelope open
@@ -540,6 +566,8 @@ MidiListener {
 					};
 				});
 			};
+
+			monoNoteOnHistory[channel].postln;
 
 			if (verbose == true) {
 				("deviceName: " ++ deviceName ++ ", deviceUID: " ++ deviceUid ++ ", deviceChannel: " ++ deviceChannel  ++ ", message: noteOff " ++ num).postln;
@@ -577,7 +605,7 @@ MidiListener {
 		}, chan: deviceChannel, srcID: deviceUid)
 	}
 
-	// Responds to MIDI CC65 for setting the monophonic portamento behavior.
+	// Responds to MIDI CC65 for setting monophonic portamento off/on.
 	// 0 = retrigger the envelope (retrigger behavior defined by CC127)
 	// 1 = continue the existing envelope and only update key and velocity
 	registerMidiMonoPortamentoEnabled { |deviceChannel, verbose = false|
@@ -628,7 +656,7 @@ MidiListener {
 			{ 1 } {	mono = true	}
 			{ mono = false };
 
-			if (mono == true) {
+			if (mono == true, {
 				if (notes[channel][nodeIndex].isPlaying) {
 
 					// If there are still keys in the history, update to the new one with/ without portamento
@@ -644,10 +672,8 @@ MidiListener {
 					}
 					{ 3 } {
 						// Iterate through the list and update to the lowest note
-						monoNoteOnHistory[channel].postln;
 						monoNoteOnHistory[channel].reverseDo { arg historicalNote, noteIndex;
 							if (historicalNote != nil) {
-								noteIndex.postln;
 								key = 127 - noteIndex;
 								velocity = historicalNote[0];
 							};
@@ -699,7 +725,7 @@ MidiListener {
 					if ((key != nil) && (velocity != nil), {
 						switch(monoPortamentoEnabled[channel])
 						{ 0 } {
-							switch(polyRetriggerBehavior[channel])
+							switch(retriggerBehavior[channel])
 							{ 1 } {
 								notes[channel][nodeIndex].free; // Forcefully remove the Synth Node from the server to silence it
 							}
@@ -718,13 +744,16 @@ MidiListener {
 							notes[channel][nodeIndex].setVelocity(this.normalize(velocity));
 						};
 					}, {
-						// Reset the note history counter
-						// Need to do this for poly mode as well?
+						// Reset the note history counter when there's no notes left in the history.
 						monoNoteOnHistoryCounter[channel] = 0;
-						monoNoteOnHistory[deviceChannel] = Array.fill(128, { nil });
+						monoNoteOnHistory[channel] = Array.fill(128, { nil });
 					});
 				};
-			};
+			}, {
+				// Reset the note history if we switch back to polyphonic mode
+				monoNoteOnHistoryCounter[channel] = 0;
+				monoNoteOnHistory[channel] = Array.fill(128, { nil });
+			});
 
 			if (verbose == true) {
 				("deviceName: " ++ deviceName ++ ", deviceUID: " ++ deviceUid ++ ", deviceChannel: " ++ deviceChannel  ++ ", message: cc126 monophonic note priority=" ++ monoPriority[deviceChannel]).postln;
@@ -736,7 +765,7 @@ MidiListener {
 	// Change this to a different CC and give it a more universal name, as it also applies to monophonic playback when portamento is disabled!
 	// 0 = close the envelope's gate
 	// 1 = force the envelope to silence
-	registerMidiPolyRetriggerBehavior { |deviceChannel, verbose = false|
+	registerMidiretriggerBehavior { |deviceChannel, verbose = false|
 		if (verbose == true) {
 			("Registering MIDI cc: 127->Polyphonic Retrigger Behavior").postln;
 		};
@@ -746,10 +775,10 @@ MidiListener {
 
 			// Store the CC value
 			// cc[chan][num] = val;
-			polyRetriggerBehavior[deviceChannel] = val;
+			retriggerBehavior[deviceChannel] = val;
 
 			if (verbose == true) {
-				("deviceName: " ++ deviceName ++ ", deviceUID: " ++ deviceUid ++ ", deviceChannel: " ++ deviceChannel  ++ ", message: cc127 polyphonic retrigger behavior=" ++ polyRetriggerBehavior[deviceChannel]).postln;
+				("deviceName: " ++ deviceName ++ ", deviceUID: " ++ deviceUid ++ ", deviceChannel: " ++ deviceChannel  ++ ", message: cc127 polyphonic retrigger behavior=" ++ retriggerBehavior[deviceChannel]).postln;
 			};
 		}, ccNum: 127, chan: deviceChannel, srcID: deviceUid)
 	}
@@ -927,7 +956,9 @@ MidiListener {
 			// The "hard" behavior is prefereable because we need to reset MIDI CC values to the new patch's defaults and may cause unpredictable output if the previous patch relies on any changed CC values.
 			notes[chan][(0..127)].do { |note|
 				// note.set(\gate, 0); // Close the gate used to hold the envelope open, if applicable. The "soft" approach.
-				note.free; // Immediately free the Synth node to silence it immediately. The "hard" approach.
+				if (note.isPlaying) {
+					note.free; // Immediately free the Synth node to silence it immediately. The "hard" approach.
+				};
 			};
 
 			this.resetCC(deviceChannel);
@@ -968,11 +999,9 @@ MidiListener {
 	newSynthNode { |channel, key, velocity, verbose = false|
 		var nodeHandler;
 
-		devicePatches[channel].postln;
-
 		if (devicePatches[channel].notNil) {
 			// Create a new Synth Node
-			nodeHandler = NodeHandler.new(patch: devicePatches[channel], outBus: outBus, verbose: true);
+			nodeHandler = NodeHandler.new(patch: devicePatches[channel], outBus: outBus, verbose: verbose);
 
 			nodeHandler.setTempo(tempo);
 			nodeHandler.setKey(this.normalize(key));
@@ -1026,7 +1055,8 @@ MidiListener {
 		}
 	}
 
-	resetNrpn { |deviceChannle|
+	resetNrpn { |deviceChannel|
+		//todo
 	}
 
 	calculateNrpnValue { |channel, bank, subBank|
@@ -1055,13 +1085,13 @@ MidiListener {
 			\cc6, 0, // Reserved as MSB for NRPN coarse value selection
 			\cc32, 0, // Reserved as LSB for PC sub-bank selection
 			\cc38, 0, // Reserved as LSB for NRPN fine value selection
-			\cc65, 0, // Reserved as monophonic portamento state
+			\cc65, 0, // Reserved as monophonic portamento off/on. Update range to match MIDI standard so <=63=off, >=64=on
 			\cc98, 0, // Reserved as LSB for NRPN sub-bank selection
 			\cc99, 0, // Reserved as MSB for NRPN bank selection
 			\cc120, nil, // Reserved as "All Sound Off" message
 			\cc123, nil, // Reserved as "All Notes Off" message
 			\cc126, 0, // Reserved as monophonic note priority
-			\cc127, 0 // Reserved as polyphonic retrigger mode
+			\cc127, 0 // Reserved as retrigger behavior
 		];
 
 		^reservedCC
